@@ -1,0 +1,39 @@
+[package]
+name = "mvdb-cli"
+description = "MiniVecDB knowledge base: import Markdown/PDF, hybrid retrieval, RAG answers, TCP server"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[lib]
+name = "mvdb_cli"
+
+[[bin]]
+name = "mvdb"
+path = "src/main.rs"
+
+[features]
+default = ["pdf"]
+# PDF text extraction (pulls in a PDF parser).
+pdf = ["dep:pdf-extract"]
+
+[dependencies]
+mvdb-storage = { path = "../mvdb-storage" }
+mvdb-sql = { path = "../mvdb-sql" }
+mvdb-search = { path = "../mvdb-search" }
+clap = { version = "4.5", features = ["derive", "env"] }
+ureq = { version = "2.12", features = ["json"] }
+serde_json = "1"
+pdf-extract = { version = "0.12", optional = true }
+
+[dev-dependencies]
+serde_json = "1"
+proptest.workspace = true
+tempfile.workspace = true
+criterion.workspace = true
+rand.workspace = true
+
+[[bench]]
+name = "kb"
+harness = false
