@@ -13,6 +13,7 @@
 
 pub mod btree;
 pub mod buffer_pool;
+pub mod lock;
 pub mod lru;
 pub mod meta;
 pub mod page;
