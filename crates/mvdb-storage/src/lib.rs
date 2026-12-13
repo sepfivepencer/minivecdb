@@ -18,4 +18,4 @@ pub mod pager;
 pub use btree::{BTree, Range, MAX_KEY_LEN, MAX_VALUE_LEN};
 pub use buffer_pool::{BufferPool, PoolStats};
 pub use page::{PageBuf, PageId, PAGE_SIZE};
-pub use pager::{FilePager, MemPager, Pager};
+pub use pager::{FilePager, MemPager, MmapPager, Pager};

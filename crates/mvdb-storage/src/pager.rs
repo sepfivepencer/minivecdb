@@ -132,6 +132,111 @@ impl Pager for FilePager {
     }
 }
 
+/// A pager backed by a memory-mapped file.
+///
+/// The whole file is mapped into our address space. Reading a page is a
+/// `memcpy` from the mapping: no syscall, but a page fault the first time a
+/// page is touched, and the OS (not us) decides what stays in memory and
+/// when dirty bytes reach disk. Writes land in the mapping and are made
+/// durable by `sync` (`msync` + `fsync`).
+///
+/// To avoid remapping on every allocation, the mapping is grown by doubling
+/// and may extend past the end of the file. Only bytes below
+/// `num_pages * PAGE_SIZE` are ever touched, so we never fault past EOF.
+#[derive(Debug)]
+pub struct MmapPager {
+    file: File,
+    map: Option<memmap2::MmapMut>,
+    num_pages: u32,
+}
+
+impl MmapPager {
+    /// Open `path`, creating an empty file if it does not exist.
+    pub fn open(path: impl AsRef<Path>) -> io::Result<Self> {
+        let fp = FilePager::open(path)?;
+        let mut p = Self {
+            file: fp.file,
+            map: None,
+            num_pages: fp.num_pages,
+        };
+        p.ensure_mapped(p.num_pages.max(16))?;
+        Ok(p)
+    }
+
+    fn mapped_pages(&self) -> u32 {
+        self.map
+            .as_ref()
+            .map_or(0, |m| (m.len() / PAGE_SIZE) as u32)
+    }
+
+    fn ensure_mapped(&mut self, pages: u32) -> io::Result<()> {
+        if pages <= self.mapped_pages() {
+            return Ok(());
+        }
+        let target = pages.max(self.mapped_pages().saturating_mul(2)).max(16);
+        if let Some(m) = self.map.take() {
+            m.flush_async()?;
+        }
+        // SAFETY: the file is opened read-write by us only; MiniVecDB is a
+        // single-process embedded database and does not support another
+        // process truncating the file underneath it.
+        let map = unsafe {
+            memmap2::MmapOptions::new()
+                .len(target as usize * PAGE_SIZE)
+                .map_mut(&self.file)?
+        };
+        self.map = Some(map);
+        Ok(())
+    }
+
+    fn slice(&self, id: PageId) -> &[u8] {
+        let off = page_offset(id) as usize;
+        &self.map.as_ref().expect("mapped")[off..off + PAGE_SIZE]
+    }
+
+    fn slice_mut(&mut self, id: PageId) -> &mut [u8] {
+        let off = page_offset(id) as usize;
+        &mut self.map.as_mut().expect("mapped")[off..off + PAGE_SIZE]
+    }
+}
+
+impl Pager for MmapPager {
+    fn read_page(&mut self, id: PageId, buf: &mut PageBuf) -> io::Result<()> {
+        if id >= self.num_pages {
+            return Err(out_of_range(id, self.num_pages));
+        }
+        buf.copy_from_slice(self.slice(id));
+        Ok(())
+    }
+
+    fn write_page(&mut self, id: PageId, buf: &PageBuf) -> io::Result<()> {
+        if id >= self.num_pages {
+            return Err(out_of_range(id, self.num_pages));
+        }
+        self.slice_mut(id).copy_from_slice(buf);
+        Ok(())
+    }
+
+    fn allocate_page(&mut self) -> io::Result<PageId> {
+        let id = self.num_pages;
+        self.file.set_len(page_offset(id) + PAGE_SIZE as u64)?;
+        self.ensure_mapped(id + 1)?;
+        self.num_pages += 1;
+        Ok(id)
+    }
+
+    fn num_pages(&self) -> u32 {
+        self.num_pages
+    }
+
+    fn sync(&mut self) -> io::Result<()> {
+        if let Some(m) = &self.map {
+            m.flush()?;
+        }
+        self.file.sync_all()
+    }
+}
+
 /// An in-memory pager for tests. It counts reads and writes so tests can
 /// check how much "disk" I/O the buffer pool really did.
 #[derive(Debug, Default)]
