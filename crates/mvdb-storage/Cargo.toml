@@ -23,3 +23,7 @@ harness = false
 [[bench]]
 name = "btree_vs_sqlite"
 harness = false
+
+[[bench]]
+name = "txn"
+harness = false
