@@ -4,13 +4,18 @@
 //!
 //! 1. [`pager`]: turns one file into an array of fixed-size pages.
 //! 2. [`buffer_pool`]: keeps hot pages in memory, evicts with [`lru`].
-//! 3. `btree` (coming next): a B+ tree whose nodes are pages.
+//! 3. [`btree`]: a B+ tree whose nodes are pages.
+//!
+//! [`meta`] owns page 0 (file header, free-page list, root slots).
 
+pub mod btree;
 pub mod buffer_pool;
 pub mod lru;
+pub mod meta;
 pub mod page;
 pub mod pager;
 
+pub use btree::{BTree, Range, MAX_KEY_LEN, MAX_VALUE_LEN};
 pub use buffer_pool::{BufferPool, PoolStats};
 pub use page::{PageBuf, PageId, PAGE_SIZE};
 pub use pager::{FilePager, MemPager, Pager};
