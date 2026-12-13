@@ -5,7 +5,7 @@ search (BM25)** and **vector search (HNSW)**, and merges keyword and vector
 results with Reciprocal Rank Fusion. Built as a private local knowledge base
 for RAG over your notes, PDFs and slides.
 
-> Status: **Stages 1–2 of 5 done** (storage engine, transactions + crash recovery). No SQL yet.
+> Status: **Stages 1–3 of 5 done** (storage engine, transactions + crash recovery, SQL). Search and RAG next.
 
 ## Why
 
@@ -18,7 +18,7 @@ for one person. MiniVecDB is one file that does both.
 ```mermaid
 flowchart TD
     CLI["mvdb CLI / TCP server (Stage 5)"] --> SQL
-    SQL["SQL parser + optimizer + volcano executor (Stage 3)"] --> IDX
+    SQL["SQL: parser, cost-based optimizer, volcano executor (Stage 3)"] --> IDX
     SQL --> TXN
     IDX["BM25 inverted index + HNSW + RRF (Stage 4)"] --> TXN
     TXN["Transactions: strict 2PL, wait-die (Stage 2)"] --> BT
@@ -36,7 +36,7 @@ flowchart TD
 |---|---|---|
 | 1 | Paged file, LRU buffer pool, B+ tree, mmap vs pread | done |
 | 2 | WAL, checkpoints, crash recovery, strict 2PL | done |
-| 3 | SQL subset, volcano executor, joins, cost-based optimizer | planned |
+| 3 | SQL subset, volcano executor, joins, cost-based optimizer | done |
 | 4 | BM25 inverted index, HNSW, RRF, recall@k benchmark | planned |
 | 5 | `mvdb` RAG CLI, TCP server with a binary protocol, Python binding | planned |
 
@@ -51,9 +51,27 @@ they mean are in [docs/design.md](docs/design.md). Run `cargo bench` yourself.
 | Insert 100k random keys | 501 ms | SQLite: 90 ms |
 | Point lookup, 100k keys | 538 ns | SQLite: 2.57 µs (includes its SQL VM) |
 | Durable commit (1 put + WAL fsync) | 170 µs | — |
+| SQL point select by primary key | 3.3 µs | SQLite: 1.2 µs |
+| SQL join + filter (20k ⋈ 10k rows) | 4.6 ms | SQLite: 0.62 ms |
 | recall@10 / p50 latency | TBD | hnswlib: TBD |
 
-## Usage (storage API, Stage 2)
+## Usage
+
+SQL (Stage 3):
+
+```rust
+use mvdb_sql::Database;
+
+let db = Database::open("notes.mvdb")?;
+db.execute("CREATE TABLE notes (id INT PRIMARY KEY, title TEXT NOT NULL)")?;
+db.execute("INSERT INTO notes VALUES (1, 'B+ trees'), (2, 'ARIES')")?;
+print!("{}", db.execute("SELECT title FROM notes WHERE id = 2")?);
+print!("{}", db.execute("EXPLAIN SELECT title FROM notes WHERE id = 2")?);
+```
+
+Interactive shell: `cargo run -p mvdb-sql --example sql_repl -- my.mvdb`
+
+Storage API (Stage 2):
 
 ```rust
 use mvdb_storage::{Db, Options};
