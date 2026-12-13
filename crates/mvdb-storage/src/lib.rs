@@ -13,6 +13,7 @@
 
 pub mod btree;
 pub mod buffer_pool;
+pub mod db;
 pub mod lock;
 pub mod lru;
 pub mod meta;
@@ -22,6 +23,7 @@ pub mod wal;
 
 pub use btree::{BTree, Range, MAX_KEY_LEN, MAX_VALUE_LEN};
 pub use buffer_pool::{BufferPool, PoolStats};
+pub use db::{Db, Error, Options, TreeId, Txn};
 pub use page::{PageBuf, PageId, PAGE_SIZE};
 pub use pager::{FilePager, MemPager, MmapPager, Pager};
 pub use wal::{WalPager, WalStats};
