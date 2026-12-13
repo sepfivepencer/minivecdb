@@ -204,3 +204,36 @@ fn concurrent_transfers_are_serializable() {
     assert_eq!(db.locked_targets(), 0);
     println!("conflicts (retried): {}", conflicts.load(Ordering::Relaxed));
 }
+
+#[test]
+fn range_batch_streams_with_own_writes() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Db::open(dir.path().join("a.mvdb"), opts()).unwrap();
+    let t = db.tree(0).unwrap();
+    let mut tx = db.begin();
+    for i in 0..100u32 {
+        tx.put(t, &(i * 2).to_be_bytes(), b"c").unwrap();
+    }
+    tx.commit().unwrap();
+    let mut tx = db.begin();
+    tx.delete(t, &10u32.to_be_bytes()).unwrap();
+    tx.put(t, &11u32.to_be_bytes(), b"own").unwrap();
+    tx.put(t, &1000u32.to_be_bytes(), b"own").unwrap();
+    let mut all = Vec::new();
+    let mut lo: Option<Vec<u8>> = None;
+    loop {
+        let b = match &lo {
+            None => Bound::Unbounded,
+            Some(k) => Bound::Excluded(k.as_slice()),
+        };
+        let (rows, next) = tx.range_batch(t, b, Bound::Unbounded, 7).unwrap();
+        all.extend(rows);
+        match next {
+            Some(k) => lo = Some(k),
+            None => break,
+        }
+    }
+    let want = tx.range(t, Bound::Unbounded, Bound::Unbounded).unwrap();
+    assert_eq!(all, want);
+    assert_eq!(all.len(), 101);
+}

@@ -74,6 +74,12 @@ impl From<LockError> for Error {
 /// Result alias for this module.
 pub type Result<T> = std::result::Result<T, Error>;
 
+/// A key/value pair.
+pub type Entry = (Vec<u8>, Vec<u8>);
+
+/// One batch of a range scan plus the key to resume after.
+pub type Batch = (Vec<Entry>, Option<Vec<u8>>);
+
 /// Identifies a tree: its (stable) root page id.
 pub type TreeId = u32;
 
@@ -151,6 +157,24 @@ impl Db {
         let res = (|| -> Result<TreeId> {
             let t = BTree::create(&mut g.pool)?;
             meta::set_root_slot(&mut g.pool, slot, t.root())?;
+            g.pool.flush_dirty()?;
+            g.pool.pager_mut().commit()?;
+            Ok(t.root())
+        })();
+        if res.is_err() {
+            abort_physical(&mut g);
+        }
+        res
+    }
+
+    /// Create a new, empty tree that is not tied to a root slot, in its own
+    /// committed system transaction, and return its id. Callers record the
+    /// id somewhere durable (for example a catalog tree). If the caller's
+    /// own transaction later aborts, the empty tree is simply unused.
+    pub fn create_tree(&self) -> Result<TreeId> {
+        let mut g = self.inner();
+        let res = (|| -> Result<TreeId> {
+            let t = BTree::create(&mut g.pool)?;
             g.pool.flush_dirty()?;
             g.pool.pager_mut().commit()?;
             Ok(t.root())
@@ -310,6 +334,58 @@ impl<'db> Txn<'db> {
             }
         }
         Ok(out.into_iter().collect())
+    }
+
+    /// Like [`Txn::range`] but returns at most about `limit` entries, plus a
+    /// key to resume from (pass it back as `Bound::Excluded`), or `None`
+    /// when the range is exhausted. Lets a query executor stream a large
+    /// table in batches instead of loading it all.
+    pub fn range_batch(
+        &mut self,
+        tree: TreeId,
+        lo: Bound<&[u8]>,
+        hi: Bound<&[u8]>,
+        limit: usize,
+    ) -> Result<Batch> {
+        self.lock(Target::Tree(tree), Mode::S)?;
+        let committed: Vec<(Vec<u8>, Vec<u8>)> = {
+            let mut g = self.db.inner();
+            BTree::open(tree)
+                .range(&mut g.pool, lo, hi)?
+                .take(limit.max(1))
+                .collect::<io::Result<_>>()?
+        };
+        let resume = if committed.len() >= limit.max(1) {
+            committed.last().map(|(k, _)| k.clone())
+        } else {
+            None
+        };
+        // Overlay own writes inside the part of the range this batch covers.
+        let covered_hi: Bound<&[u8]> = match &resume {
+            Some(k) => Bound::Included(k.as_slice()),
+            None => hi,
+        };
+        let in_range = |k: &[u8]| {
+            (match lo {
+                Bound::Unbounded => true,
+                Bound::Included(l) => k >= l,
+                Bound::Excluded(l) => k > l,
+            }) && (match covered_hi {
+                Bound::Unbounded => true,
+                Bound::Included(h) => k <= h,
+                Bound::Excluded(h) => k < h,
+            })
+        };
+        let mut out: BTreeMap<Vec<u8>, Vec<u8>> = committed.into_iter().collect();
+        for ((t, k), w) in &self.writes {
+            if *t == tree && in_range(k) {
+                match w {
+                    Some(v) => out.insert(k.clone(), v.clone()),
+                    None => out.remove(k),
+                };
+            }
+        }
+        Ok((out.into_iter().collect(), resume))
     }
 
     /// Make all writes durable and visible, atomically.
