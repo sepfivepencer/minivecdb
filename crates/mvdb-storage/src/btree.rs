@@ -195,6 +195,53 @@ impl<'a> Reader<'a> {
     }
 }
 
+enum Step {
+    Child(PageId),
+    Done(Option<Vec<u8>>),
+}
+
+/// One step of a point lookup on raw page bytes: in an internal node, the
+/// child to follow; in a leaf, the value (if present). No allocation except
+/// the returned value.
+fn lookup_step(p: &PageBuf, key: &[u8]) -> io::Result<Step> {
+    let n = u16::from_le_bytes([p[1], p[2]]) as usize;
+    let mut r = Reader { p, at: HEADER };
+    match p[0] {
+        LEAF => {
+            for _ in 0..n {
+                let kl = r.u16()? as usize;
+                let vl = r.u16()? as usize;
+                let k = r.bytes(kl)?;
+                match k.cmp(key) {
+                    std::cmp::Ordering::Less => {
+                        r.bytes(vl)?;
+                    }
+                    std::cmp::Ordering::Equal => {
+                        return Ok(Step::Done(Some(r.bytes(vl)?.to_vec())))
+                    }
+                    std::cmp::Ordering::Greater => break,
+                }
+            }
+            Ok(Step::Done(None))
+        }
+        INTERNAL => {
+            let mut child = u32::from_le_bytes([p[3], p[4], p[5], p[6]]);
+            for _ in 0..n {
+                let kl = r.u16()? as usize;
+                let k = r.bytes(kl)?;
+                let c = r.u32()?;
+                if k <= key {
+                    child = c;
+                } else {
+                    break;
+                }
+            }
+            Ok(Step::Child(child))
+        }
+        t => Err(corrupt(format!("page is not a B+ tree node (tag {t})"))),
+    }
+}
+
 /// Index of the child that may contain `key`.
 fn child_index(keys: &[Vec<u8>], key: &[u8]) -> usize {
     keys.partition_point(|k| k.as_slice() <= key)
@@ -276,57 +323,33 @@ impl BTree {
         pool: &mut BufferPool<P>,
         key: &[u8],
     ) -> io::Result<Option<Vec<u8>>> {
-        enum Step {
-            Child(PageId),
-            Done(Option<Vec<u8>>),
-        }
         let mut id = self.root;
         loop {
-            let step = pool.read_page(id, |p| -> io::Result<Step> {
-                let n = u16::from_le_bytes([p[1], p[2]]) as usize;
-                let mut r = Reader { p, at: HEADER };
-                match p[0] {
-                    LEAF => {
-                        for _ in 0..n {
-                            let kl = r.u16()? as usize;
-                            let vl = r.u16()? as usize;
-                            let k = r.bytes(kl)?;
-                            match k.cmp(key) {
-                                std::cmp::Ordering::Less => {
-                                    r.bytes(vl)?;
-                                }
-                                std::cmp::Ordering::Equal => {
-                                    return Ok(Step::Done(Some(r.bytes(vl)?.to_vec())))
-                                }
-                                std::cmp::Ordering::Greater => break,
-                            }
-                        }
-                        Ok(Step::Done(None))
-                    }
-                    INTERNAL => {
-                        let mut child = u32::from_le_bytes([p[3], p[4], p[5], p[6]]);
-                        for _ in 0..n {
-                            let kl = r.u16()? as usize;
-                            let k = r.bytes(kl)?;
-                            let c = r.u32()?;
-                            if k <= key {
-                                child = c;
-                            } else {
-                                break;
-                            }
-                        }
-                        Ok(Step::Child(child))
-                    }
-                    t => Err(corrupt(format!(
-                        "page {id} is not a B+ tree node (tag {t})"
-                    ))),
-                }
-            })??;
-            match step {
+            match pool.read_page(id, |p| lookup_step(p, key))?? {
                 Step::Child(c) => id = c,
                 Step::Done(v) => return Ok(v),
             }
         }
+    }
+
+    /// If `id` is an internal node, the child to follow for `key`; `None`
+    /// for a leaf. Scans page bytes without decoding the node.
+    fn child_for<P: Pager>(
+        &self,
+        pool: &mut BufferPool<P>,
+        id: PageId,
+        key: &[u8],
+    ) -> io::Result<Option<PageId>> {
+        pool.read_page(id, |p| -> io::Result<Option<PageId>> {
+            if p[0] == INTERNAL {
+                match lookup_step(p, key)? {
+                    Step::Child(c) => Ok(Some(c)),
+                    Step::Done(_) => unreachable!(),
+                }
+            } else {
+                Ok(None)
+            }
+        })?
     }
 
     /// Insert or overwrite. Returns the previous value, if any.
@@ -362,6 +385,22 @@ impl BTree {
         key: &[u8],
         value: &[u8],
     ) -> io::Result<(Option<Vec<u8>>, Status)> {
+        // Internal node: recurse first, and only decode this node if the
+        // child split. Most inserts touch nothing above the leaf.
+        if let Some(child) = self.child_for(pool, id, key)? {
+            let (old, status) = self.insert_rec(pool, child, key, value)?;
+            let Status::Split(sep, right) = status else {
+                return Ok((old, Status::Fine));
+            };
+            let mut node = read_node(pool, id)?;
+            let Node::Internal { keys, children } = &mut node else {
+                return Err(corrupt("node changed type during insert"));
+            };
+            let i = child_index(keys, key);
+            keys.insert(i, sep);
+            children.insert(i + 1, right);
+            return Ok((old, store(pool, id, node)?));
+        }
         let mut node = read_node(pool, id)?;
         let old = match &mut node {
             Node::Leaf { keys, vals, .. } => match keys.binary_search_by(|k| k.as_slice().cmp(key))
@@ -373,19 +412,7 @@ impl BTree {
                     None
                 }
             },
-            Node::Internal { keys, children } => {
-                let i = child_index(keys, key);
-                let (old, status) = self.insert_rec(pool, children[i], key, value)?;
-                match status {
-                    Status::Split(sep, right) => {
-                        keys.insert(i, sep);
-                        children.insert(i + 1, right);
-                    }
-                    // Inserts never shrink a child below where it was.
-                    Status::Fine | Status::Underflow => return Ok((old, Status::Fine)),
-                }
-                old
-            }
+            Node::Internal { .. } => unreachable!("handled above"),
         };
         let status = store(pool, id, node)?;
         Ok((old, status))
@@ -412,37 +439,40 @@ impl BTree {
         id: PageId,
         key: &[u8],
     ) -> io::Result<(Option<Vec<u8>>, Status)> {
+        if let Some(child) = self.child_for(pool, id, key)? {
+            let (old, status) = self.delete_rec(pool, child, key)?;
+            if let Status::Fine = status {
+                return Ok((old, Status::Fine));
+            }
+            let mut node = read_node(pool, id)?;
+            let Node::Internal { keys, children } = &mut node else {
+                return Err(corrupt("node changed type during delete"));
+            };
+            let i = child_index(keys, key);
+            let changed = match status {
+                Status::Fine => false,
+                Status::Split(sep, right) => {
+                    keys.insert(i, sep);
+                    children.insert(i + 1, right);
+                    true
+                }
+                Status::Underflow => fix_child(pool, keys, children, i)?,
+            };
+            if !changed {
+                return Ok((old, Status::Fine));
+            }
+            return Ok((old, store(pool, id, node)?));
+        }
         let mut node = read_node(pool, id)?;
-        let old = match &mut node {
-            Node::Leaf { keys, vals, .. } => {
-                match keys.binary_search_by(|k| k.as_slice().cmp(key)) {
-                    Ok(i) => {
-                        keys.remove(i);
-                        Some(vals.remove(i))
-                    }
-                    Err(_) => return Ok((None, Status::Fine)),
-                }
-            }
-            Node::Internal { keys, children } => {
-                let i = child_index(keys, key);
-                let (old, status) = self.delete_rec(pool, children[i], key)?;
-                let changed = match status {
-                    Status::Fine => false,
-                    Status::Split(sep, right) => {
-                        keys.insert(i, sep);
-                        children.insert(i + 1, right);
-                        true
-                    }
-                    Status::Underflow => fix_child(pool, keys, children, i)?,
-                };
-                if !changed {
-                    return Ok((old, Status::Fine));
-                }
-                old
-            }
+        let Node::Leaf { keys, vals, .. } = &mut node else {
+            return Err(corrupt("expected a leaf"));
         };
-        let status = store(pool, id, node)?;
-        Ok((old, status))
+        let Ok(i) = keys.binary_search_by(|k| k.as_slice().cmp(key)) else {
+            return Ok((None, Status::Fine));
+        };
+        keys.remove(i);
+        let old = vals.remove(i);
+        Ok((Some(old), store(pool, id, node)?))
     }
 
     /// The root split into (root, right). Move the root's contents to a new
