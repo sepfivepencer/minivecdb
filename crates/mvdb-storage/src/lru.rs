@@ -3,59 +3,110 @@
 //! It tracks frame ids only, never page bytes. "Touch" a frame each time it
 //! is used; `pop_lru` returns the frame that was used longest ago.
 //!
-//! ===================== YOUR TASK (part 1 of 2) =====================
-//! Fill in the fields and the four `todo!()`s below until
-//! `cargo test -p mvdb-storage lru` passes.
-//!
-//! - First make it correct. A `VecDeque<FrameId>` is fine (O(n) touch).
-//! - Stretch goal: make `touch`, `pop_lru` and `remove` O(1). Hint: a
-//!   doubly linked list stored in two `Vec`s (`prev`, `next`) indexed by
-//!   frame id, because frame ids are small dense integers `0..capacity`.
-//! ===================================================================
+//! Implementation: an intrusive doubly linked list stored in two `Vec`s,
+//! indexed by frame id. Frame ids are small dense integers, so a `Vec` is a
+//! perfect "pointer table" and every operation is O(1) with no allocation
+//! after `new`.
 
 /// Index of a slot in the buffer pool (`0..capacity`).
 pub type FrameId = usize;
 
+const NIL: usize = usize::MAX;
+
 /// Least-recently-used replacement policy over frame ids `0..capacity`.
 #[derive(Debug)]
 pub struct Lru {
-    // TODO: your fields here. Delete this placeholder.
-    _todo: (),
+    prev: Vec<usize>,
+    next: Vec<usize>,
+    in_list: Vec<bool>,
+    /// Least recently used end.
+    head: usize,
+    /// Most recently used end.
+    tail: usize,
+    len: usize,
 }
 
 impl Lru {
     /// A replacer for frame ids `0..capacity`, initially tracking nothing.
     pub fn new(capacity: usize) -> Self {
-        let _ = capacity;
-        todo!("create an empty LRU")
+        Self {
+            prev: vec![NIL; capacity],
+            next: vec![NIL; capacity],
+            in_list: vec![false; capacity],
+            head: NIL,
+            tail: NIL,
+            len: 0,
+        }
+    }
+
+    fn unlink(&mut self, f: FrameId) {
+        let (p, n) = (self.prev[f], self.next[f]);
+        if p == NIL {
+            self.head = n;
+        } else {
+            self.next[p] = n;
+        }
+        if n == NIL {
+            self.tail = p;
+        } else {
+            self.prev[n] = p;
+        }
+        self.prev[f] = NIL;
+        self.next[f] = NIL;
+        self.in_list[f] = false;
+        self.len -= 1;
+    }
+
+    fn push_back(&mut self, f: FrameId) {
+        self.prev[f] = self.tail;
+        self.next[f] = NIL;
+        if self.tail == NIL {
+            self.head = f;
+        } else {
+            self.next[self.tail] = f;
+        }
+        self.tail = f;
+        self.in_list[f] = true;
+        self.len += 1;
     }
 
     /// Mark `frame` as the most recently used. Starts tracking it if it was
-    /// not tracked yet.
+    /// not tracked yet. Panics if `frame >= capacity`.
     pub fn touch(&mut self, frame: FrameId) {
-        let _ = frame;
-        todo!("move frame to the most-recently-used end")
+        if self.in_list[frame] {
+            if self.tail == frame {
+                return;
+            }
+            self.unlink(frame);
+        }
+        self.push_back(frame);
     }
 
     /// Remove and return the least recently used frame, or `None` if empty.
     pub fn pop_lru(&mut self) -> Option<FrameId> {
-        todo!("pop from the least-recently-used end")
+        if self.head == NIL {
+            return None;
+        }
+        let f = self.head;
+        self.unlink(f);
+        Some(f)
     }
 
     /// Stop tracking `frame`. Does nothing if it is not tracked.
     pub fn remove(&mut self, frame: FrameId) {
-        let _ = frame;
-        todo!("unlink frame")
+        if self.in_list.get(frame).copied().unwrap_or(false) {
+            self.unlink(frame);
+        }
     }
 
     /// Number of tracked frames.
     pub fn len(&self) -> usize {
-        todo!()
+        self.len
     }
 
     /// True if no frame is tracked.
     pub fn is_empty(&self) -> bool {
-        self.len() == 0
+        self.len == 0
     }
 }
 

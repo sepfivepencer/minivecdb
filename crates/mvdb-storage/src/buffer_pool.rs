@@ -137,26 +137,54 @@ impl<P: Pager> BufferPool<P> {
         Ok(self.pager)
     }
 
-    // ===================== YOUR TASK (part 2 of 2) =====================
     /// Return the frame that holds page `id`, loading it if needed.
     ///
-    /// Steps:
-    /// 1. Hit: `id` is in `page_table`. Touch it in the LRU, count a hit,
-    ///    return its frame.
-    /// 2. Miss: count a miss. Pick a frame:
-    ///    - if `frames.len() < capacity`, push a new `Frame` (use
-    ///      `zeroed_page()` for its data);
-    ///    - else ask the LRU for a victim. Count an eviction. If the victim
-    ///      is dirty, write it back first (and count a dirty writeback).
-    ///      Remove the victim's old page id from `page_table`.
-    /// 3. Read page `id` from the pager into that frame, set
-    ///    `page_id = id`, `dirty = false`, insert into `page_table`, touch.
-    ///
-    /// Think about: what must happen if `pager.read_page` fails (say `id`
-    /// is out of range)? The pool must stay consistent. A test checks this.
-    // ===================================================================
+    /// On a miss we read the page into a fresh buffer *before* evicting
+    /// anything. If the read fails, the pool is untouched: no page lost its
+    /// frame and no frame is left half-filled.
     fn frame_for(&mut self, id: PageId) -> io::Result<FrameId> {
-        let _ = (id, zeroed_page);
-        todo!("buffer pool hit/miss/evict logic")
+        if let Some(&fid) = self.page_table.get(&id) {
+            self.stats.hits += 1;
+            self.lru.touch(fid);
+            return Ok(fid);
+        }
+
+        let mut data = zeroed_page();
+        self.pager.read_page(id, &mut data)?;
+        self.stats.misses += 1;
+
+        let fid = if self.frames.len() < self.capacity {
+            self.frames.push(Frame {
+                page_id: id,
+                data,
+                dirty: false,
+            });
+            self.frames.len() - 1
+        } else {
+            let fid = self
+                .lru
+                .pop_lru()
+                .expect("pool is full, so every frame is in the LRU");
+            let victim = &mut self.frames[fid];
+            if victim.dirty {
+                if let Err(e) = self.pager.write_page(victim.page_id, &victim.data) {
+                    self.lru.touch(fid); // put it back, nothing changed
+                    return Err(e);
+                }
+                self.stats.dirty_writebacks += 1;
+            }
+            self.stats.evictions += 1;
+            self.page_table.remove(&victim.page_id);
+            *victim = Frame {
+                page_id: id,
+                data,
+                dirty: false,
+            };
+            fid
+        };
+
+        self.page_table.insert(id, fid);
+        self.lru.touch(fid);
+        Ok(fid)
     }
 }
