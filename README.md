@@ -5,7 +5,7 @@ search (BM25)** and **vector search (HNSW)**, and merges keyword and vector
 results with Reciprocal Rank Fusion. Built as a private local knowledge base
 for RAG over your notes, PDFs and slides.
 
-> Status: **Stages 1–3 of 5 done** (storage engine, transactions + crash recovery, SQL). Search and RAG next.
+> Status: **Stages 1–4 of 5 done** (storage, transactions + recovery, SQL, hybrid search). RAG app next.
 
 ## Why
 
@@ -20,7 +20,7 @@ flowchart TD
     CLI["mvdb CLI / TCP server (Stage 5)"] --> SQL
     SQL["SQL: parser, cost-based optimizer, volcano executor (Stage 3)"] --> IDX
     SQL --> TXN
-    IDX["BM25 inverted index + HNSW + RRF (Stage 4)"] --> TXN
+    IDX["Hybrid search: BM25 + HNSW + RRF (Stage 4)"] --> TXN
     TXN["Transactions: strict 2PL, wait-die (Stage 2)"] --> BT
     BT["B+ tree (Stage 1)"] --> BP
     BP["Buffer pool, LRU eviction (Stage 1)"]
@@ -37,7 +37,7 @@ flowchart TD
 | 1 | Paged file, LRU buffer pool, B+ tree, mmap vs pread | done |
 | 2 | WAL, checkpoints, crash recovery, strict 2PL | done |
 | 3 | SQL subset, volcano executor, joins, cost-based optimizer | done |
-| 4 | BM25 inverted index, HNSW, RRF, recall@k benchmark | planned |
+| 4 | BM25 inverted index, HNSW, RRF, recall@k benchmark | done |
 | 5 | `mvdb` RAG CLI, TCP server with a binary protocol, Python binding | planned |
 
 ## Benchmarks
@@ -53,7 +53,7 @@ they mean are in [docs/design.md](docs/design.md). Run `cargo bench` yourself.
 | Durable commit (1 put + WAL fsync) | 170 µs | — |
 | SQL point select by primary key | 3.3 µs | SQLite: 1.2 µs |
 | SQL join + filter (20k ⋈ 10k rows) | 4.6 ms | SQLite: 0.62 ms |
-| recall@10 / p50 latency | TBD | hnswlib: TBD |
+| recall@10 at ef=64 (20k × 128-d) | 0.985, 185 µs | hnswlib: 0.985, 65 µs |
 
 ## Usage
 

@@ -383,6 +383,95 @@ No aggregates/GROUP BY, no secondary indexes, no outer joins, rows up to
 1 KiB (no overflow pages), primary key cannot be updated, statements are
 autocommit only.
 
+## Stage 4: full-text + vector search (`crates/mvdb-search`)
+
+### Concepts in short
+
+- **Inverted index:** for every term, the list of documents containing it
+  (a *posting list*) with the term frequency. A query reads only the lists
+  of its terms instead of every document.
+- **BM25:** score(d) = Σ over query terms of
+  `idf · tf·(k1+1) / (tf + k1·(1 − b + b·|d|/avgdl))`, with
+  `idf = ln(1 + (N − df + 0.5)/(df + 0.5))`. Rare terms count more (idf),
+  repeating a term helps but saturates (k1 = 1.2), and long documents are
+  normalized (b = 0.75).
+- **Cosine similarity:** the angle between two embedding vectors,
+  `a·b / (|a||b|)`. We normalize vectors once on insert, so it is just a dot
+  product.
+- **HNSW:** a proximity graph searched greedily, with sparse upper layers
+  (like a skip list) for long jumps. `M` = edges per node, `ef` = beam width:
+  larger `ef` → higher recall, slower search.
+- **Reciprocal Rank Fusion:** fused score = Σ 1/(60 + rank). Uses only ranks,
+  so BM25 scores and cosine similarities need no calibration.
+
+### Design
+
+- **Tokenizer:** lowercase, split on non-word characters, keep code
+  identifiers whole *and* split them (`read_page` → `read_page`, `read`,
+  `page`; `BufferPool` → `bufferpool`, `buffer`, `pool`), drop stop words.
+  No stemming: exact names matter here, and vectors cover word forms.
+- **Postings are B+ tree keys** `term 0x00 doc_id` → (tf, doc length), so the
+  index is transactional and crash-safe for free, and a posting list is a
+  prefix range scan. The document length is copied into each posting:
+  looking documents up one by one was 80% of query time (15 ms → 6.5 ms).
+- **Vectors** are stored in the database (chunked to fit the 1 KiB value
+  limit). The **HNSW graph lives in memory** and is rebuilt from the stored
+  vectors on open. Trade-off: the graph can never disagree with committed
+  data, but opening a large index costs a rebuild (≈ 1,900 inserts/s at 128
+  dims). Persisting the graph is the next step for large collections.
+- **HNSW details:** neighbour-selection heuristic (paper's Algorithm 4) with
+  pruned-connection backfill, all vectors in one contiguous `Vec<f32>`, an
+  8-lane dot product the compiler vectorizes, and a bitset for visited nodes
+  (replacing a `HashSet` made search 2× faster). Deletes are tombstones.
+- **Hybrid search** takes the top `max(4k, 20)` from each side and fuses with
+  RRF; each hit reports its rank on both sides, which makes results
+  explainable ("found by keyword", "found by meaning", or both).
+
+### recall@k vs hnswlib
+
+`examples/recall.rs` builds a dataset, computes exact top-10 by brute force,
+writes `.fvecs` files, and `bench/hnswlib_recall.py` runs hnswlib 0.8 on the
+same files with the same parameters (cosine, M=16, ef_construction=200, one
+thread). 20,000 vectors × 128 dims, heavily overlapping Gaussian clusters,
+500 queries. Same 4-vCPU VM.
+
+| ef | MiniVecDB recall@10 | MiniVecDB µs/query | hnswlib recall@10 | hnswlib µs/query |
+|---|---|---|---|---|
+| 16 | 0.9754 | 66 | 0.9734 | 23 |
+| 32 | 0.9802 | 109 | 0.9796 | 36 |
+| 64 | 0.9846 | 185 | 0.9850 | 65 |
+| 128 | 0.9914 | 374 | 0.9902 | 126 |
+| 256 | 0.9970 | 749 | 0.9954 | 250 |
+
+Build: MiniVecDB 10.7 s, hnswlib 4.3 s. Brute force: 1.4 ms/query.
+
+Honest reading: **the recall curves match** (the graph quality is the same),
+but hnswlib is about **3× faster per query** and 2.5× faster to build. It
+uses hand-written SIMD distance kernels, prefetching, and a reused
+visited-list pool; we use portable Rust and allocate a bitset and heaps per
+query. Even so, ef=16 is 20× faster than brute force at 97.5% recall.
+
+### Query latency (`benches/search.rs`, 10k docs)
+
+| Query | Time |
+|---|---|
+| HNSW top-10, ef=64, 64 dims | 28 µs |
+| BM25, two terms that each appear in ~72% of docs | 6.5 ms |
+| Hybrid (both + RRF) | 4.9 ms |
+
+The BM25 case is a worst case (≈14,500 postings to score). Top-k pruning
+(WAND / block-max) would skip most of them.
+
+### Testing
+
+Tokenizer cases (identifiers, Unicode, stop words), BM25 ranking properties
+(identifier match, tf saturation with length normalization, idf), upsert and
+delete on both indexes, hybrid behaviour (a synonym query with no keyword
+hit is found through the vector side, an exact identifier with a vague
+vector is pulled up by the keyword side), persistence and HNSW rebuild,
+HNSW recall > 0.95 and exact self-match, tombstones and replacement, RRF
+arithmetic and tie-breaking.
+
 ## Testing strategy
 
 - Tests are written before the code.
