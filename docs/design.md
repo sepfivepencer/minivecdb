@@ -180,6 +180,105 @@ Tracks frame ids only. `touch` on every access, `pop_lru` to choose a victim.
 
 (Coming next: method and results.)
 
+## Stage 2: transactions and recovery
+
+### Concepts in short
+
+- **Transaction:** a group of reads and writes that behaves as one unit.
+  **ACID** = Atomic (all or nothing), Consistent (invariants hold),
+  Isolated (concurrent transactions do not see each other's half-done
+  work), Durable (once commit returns, a crash cannot undo it).
+- **Write-ahead log (WAL):** before changing data, append a description of
+  the change to a log and fsync the log. After a crash, replay the log.
+  The rule is "log first, data later".
+- **Checkpoint:** copy logged changes into the main file so the log can be
+  emptied and recovery stays short.
+- **ARIES** (the classic recovery algorithm) has three passes after a
+  crash: *analysis* (what was running, which pages were dirty), *redo*
+  (repeat history from the log), *undo* (roll back losers). It allows
+  "steal" (uncommitted pages may be written to the data file) and
+  "no-force" (committed pages need not be written at commit), which is why
+  it needs both redo and undo.
+- **Two-phase locking (2PL):** take locks while running, release none until
+  the end. Gives serializability. **Strict** 2PL releases at commit/abort,
+  so nobody reads uncommitted data.
+- **MVCC** (the alternative we did not pick): keep several versions of each
+  row so readers never block writers. Better for read-heavy concurrency, but
+  needs version chains and garbage collection.
+
+### Design
+
+```
+Txn (buffered writes, key/tree locks)
+   │ commit: under the db mutex
+   ▼
+B+ tree ──► BufferPool ──► WalPager ──► x.mvdb-wal  (append-only, fsync on commit)
+                                └─────► x.mvdb      (written only by checkpoint)
+```
+
+- **WalPager** (`wal.rs`) implements the same `Pager` trait, so the B+ tree
+  and buffer pool did not change. Page writes append full-page frames to the
+  WAL; `commit` appends a commit frame and fsyncs. Reads look in the WAL
+  index first, then the database file.
+- **No-steal towards the data file, no-force at commit.** The database file
+  only receives pages from already-committed WAL frames during a checkpoint,
+  so it never holds uncommitted data. Recovery is therefore ARIES's
+  analysis + redo only, no undo. This is the same idea as SQLite's WAL mode.
+  The buffer pool may still evict uncommitted dirty pages during a commit;
+  they go to the WAL as page frames with no commit frame after them, and
+  recovery discards them.
+- **Torn writes and stale frames.** Each frame has a checksum chained from
+  the previous frame and a random per-generation salt. Recovery stops at the
+  first frame that fails the chain; anything after the last commit frame is
+  dropped. Resetting the WAL writes a new salt first, so leftovers from the
+  previous generation can never be replayed.
+- **Checkpoint order:** copy pages → fsync database file → write new WAL
+  header (new salt) → truncate WAL. A crash at any point either replays the
+  same pages again (idempotent) or finds an empty WAL.
+- **Isolation: strict 2PL, serializable** (`lock.rs`). Lock targets are a
+  whole tree or one key (multiple-granularity locking with IS/IX/S/X). Point
+  reads take IS(tree)+S(key), writes IX(tree)+X(key), range scans S(tree),
+  which conflicts with writers' IX and prevents phantoms.
+- **Deadlocks: wait-die.** Older transactions wait for younger ones; younger
+  ones abort with `Error::Conflict` and retry with the same timestamp
+  (`Db::begin_retry`), so they cannot starve. No deadlock detector needed.
+- **Writes are buffered in the transaction** and applied to the B+ trees
+  only at commit, under one database mutex. That keeps physical page access
+  single-threaded (no latch crabbing yet) while transactions still run and
+  lock concurrently. Abort is free: drop the buffer.
+- If applying or logging a commit fails half-way, `rollback` truncates the
+  WAL back to the last commit and the buffer pool is emptied.
+
+### Testing
+
+- `tests/wal.rs`: recovery without checkpoint; uncommitted tail lost; WAL
+  cut at many byte offsets (torn writes); a flipped byte in a frame; a stale
+  tail from an older WAL generation.
+- `lock.rs` unit tests: compatibility matrix, upgrade, wait-die both ways.
+- `tests/txn.rs`: read-your-writes, abort, a transaction larger than the
+  cache, phantom prevention, and 4 threads × 200 concurrent bank transfers
+  (total conserved, every committed transfer counted once).
+- `tests/crash.rs` + `src/bin/mvdb-crash-worker.rs`: a child process runs
+  transfers plus inserts/deletes across two trees; the test SIGKILLs it at
+  random moments, reopens, and checks durability (no acknowledged commit
+  lost), atomicity across trees, the balance invariant, and B+ tree
+  structure. 300 kills and 53,056 committed transactions with no violation.
+  Sanity check: making commits non-atomic (one commit per write) is caught
+  in the 2nd round.
+- Limitation: SIGKILL does not lose the OS page cache, so this does not
+  prove fsync placement against power loss. A fault-injecting pager that
+  drops un-fsynced writes is the next step.
+
+### Numbers (same 4-vCPU cloud VM)
+
+| Workload | Time |
+|---|---|
+| Durable commit, one 32-byte put (WAL fsync) | 170 µs |
+| Read-only transaction, one get | 845 ns |
+
+The durable commit is almost all fsync latency. Group commit (one fsync for
+many concurrent committers) is the standard fix.
+
 ## Testing strategy
 
 - Tests are written before the code.

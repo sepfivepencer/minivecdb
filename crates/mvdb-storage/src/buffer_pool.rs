@@ -102,13 +102,34 @@ impl<P: Pager> BufferPool<P> {
 
     /// Write every dirty page back and fsync.
     pub fn flush_all(&mut self) -> io::Result<()> {
+        self.flush_dirty()?;
+        self.pager.sync()
+    }
+
+    /// Write every dirty page to the pager, without asking for durability.
+    /// Used by the transaction layer: dirty pages go to the WAL, and the
+    /// commit record makes them durable.
+    pub fn flush_dirty(&mut self) -> io::Result<()> {
         for frame in &mut self.frames {
             if frame.dirty {
                 self.pager.write_page(frame.page_id, &frame.data)?;
                 frame.dirty = false;
             }
         }
-        self.pager.sync()
+        Ok(())
+    }
+
+    /// Drop every cached page, dirty or not, without writing anything.
+    /// Used after a rollback: cached copies may hold uncommitted changes.
+    pub fn discard_all(&mut self) {
+        while self.lru.pop_lru().is_some() {}
+        self.frames.clear();
+        self.page_table.clear();
+    }
+
+    /// Mutable access to the pager (for commit, rollback, checkpoint).
+    pub fn pager_mut(&mut self) -> &mut P {
+        &mut self.pager
     }
 
     /// Number of pages in the underlying file.
