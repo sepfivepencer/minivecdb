@@ -12,3 +12,14 @@ memmap2.workspace = true
 [dev-dependencies]
 proptest.workspace = true
 tempfile.workspace = true
+criterion.workspace = true
+rand.workspace = true
+rusqlite.workspace = true
+
+[[bench]]
+name = "pager"
+harness = false
+
+[[bench]]
+name = "btree_vs_sqlite"
+harness = false

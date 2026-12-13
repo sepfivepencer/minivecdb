@@ -13,6 +13,8 @@ memmap2 = "0.9"
 proptest = "1"
 criterion = "0.5"
 tempfile = "3"
+rand = { version = "0.8", features = ["small_rng"] }
+rusqlite = { version = "0.32", features = ["bundled"] }
 
 [profile.bench]
 debug = true

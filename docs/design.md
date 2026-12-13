@@ -14,8 +14,11 @@ why, and what we measured.
   not is rejected on open (it was probably cut off mid-write).
 - New pages are created by growing the file with `set_len`; the OS fills
   them with zeros.
-- (Planned) Page 0 will become a header page: magic bytes, format version,
-  root page of the B+ tree, free-list head.
+- Page 0 is the header (`meta.rs`): magic `MVDB\0\0\0\x01`, format version,
+  head of the free-page list, and 64 "root slots" where higher layers store
+  root page ids (Stage 3 will keep the catalog there).
+- Freed pages form a linked list through their first bytes and are reused
+  before the file grows.
 
 ### Pager
 
@@ -27,18 +30,139 @@ contents.
   syscall per page, no shared seek cursor.
 - `MemPager` keeps pages in a `Vec` and counts reads and writes. Tests use it
   to check exactly how much I/O the buffer pool did.
-- (Planned) `MmapPager`, to compare against `FilePager`.
+- `MmapPager` maps the file with `memmap2`. Reads and writes are `memcpy`
+  into/out of the mapping; `sync` is `msync` + `fsync`. The mapping grows by
+  doubling so allocation does not remap every time.
+- Both file pagers produce byte-identical files and pass the same tests.
 
 ### Buffer pool
 
 - A fixed number of **frames** (capacity), each holding one page plus a
   `dirty` flag.
 - A `page_table: HashMap<PageId, FrameId>` says which frame holds which page.
-- Access is through closures, `read_page(id, |page| ...)` and
-  `write_page(id, |page| ...)`. The borrow ends when the closure returns, so
-  a page cannot be evicted while in use. This replaces pin counts while we
-  are single-threaded. Stage 2 adds pins and latches.
-- Writes are lazy: a dirty page goes to disk only when it is evicted or on
+- Access is through closures, `read_page(id,### LRU replacer
+
+Tracks frame ids only. `touch` on every access, `pop_lru` to choose a victim.
+
+- Implemented as a doubly linked list stored in two `Vec`s (`prev`, `next`)
+  indexed by frame id. Frame ids are dense `0..capacity`, so the `Vec` is the
+  node table and every operation is O(1) with no allocation after `new`.
+- Known weakness: one big scan (e.g. a full range scan) pushes every hot page
+  out ("sequential flooding"). LRU-K or CLOCK with a scan-resistant variant
+  would fix it; revisit when the query layer issues scans.
+
+### Buffer pool miss path
+
+On a miss the page is read into a fresh buffer **before** a victim is
+chosen. If the read fails, nothing has changed: no cached page lost its
+frame, and no frame is half-filled. If writing back a dirty victim fails,
+the victim goes back into the LRU. (`failed_read_leaves_pool_usable` checks
+this.)
+
+### B+ tree
+
+Code: `btree.rs`. Keys and values are byte strings (keys 1–256 bytes, values
+up to 1024 bytes; bigger values need overflow pages, planned for Stage 3).
+
+Page formats (little endian):
+
+```text
+leaf:     [1][n: u16][next_leaf: u32]  n × ([klen: u16][vlen: u16][key][value])
+internal: [2][n: u16][child_0: u32]    n × ([klen: u16][key][child_i+1: u32])
+```
+
+`child_i` holds keys `k` with `key_{i-1} <= k < key_i`. Leaves are linked
+left to right; page 0 (the header) doubles as the "no next leaf" marker.
+
+Decisions:
+
+- **Split by bytes, not by count.** Entries vary in size, so a node is "full"
+  when its encoded size passes 4089 bytes. A split picks the point that makes
+  the two halves closest in bytes. Because one entry is at most 1284 bytes
+  (≤ a third of a page; checked at compile time), both halves always fit.
+- **Delete rebalances.** A node under a quarter full asks its parent to fix
+  it. The parent concatenates it with a sibling: if the result fits in one
+  page it is a merge (right page freed, separator removed), otherwise the
+  entries are split evenly again (redistribution, separator replaced). A
+  longer separator can overflow the parent, so delete can also cause splits.
+- **Stable root id.** When the root splits, its contents move to a new page
+  and the root page becomes the new parent. When the root has one child left,
+  the child is pulled up into the root page. So a tree's root id never
+  changes, and the catalog can store it once.
+- **Decode to modify, scan to read.** Modifications decode a node into Rust
+  `Vec`s, change it, and encode it back. Lookups and the descent part of
+  insert/delete scan page bytes directly and decode only the nodes that
+  actually change. That one change made inserts 2.2× faster.
+- **Single-threaded.** Every call takes `&mut BufferPool`. Stage 2 adds
+  latching (crabbing) and the WAL.
+
+Testing: unit tests, plus two proptest model tests that run random
+insert/delete/get/range sequences against `std::collections::BTreeMap` (one
+with small keys, one with max-size keys so internal nodes split and merge
+constantly), then run `BTree::check`, which verifies: sorted keys, keys
+inside parent bounds, all leaves at one depth, no page reachable twice, no
+empty non-root nodes, and that the leaf chain matches the in-order leaves.
+Set `PROPTEST_CASES=2000` for a long fuzz run.
+
+### mmap vs pread
+
+`benches/pager.rs`. 64 MiB file, warm in the OS page cache, 1024 page
+accesses per iteration. This measures the CPU cost of each path, not disk.
+
+Results on a 4-vCPU cloud VM (Intel Xeon @ 2.3 GHz, ext4), criterion
+medians. Cloud VMs are noisy; rerun on your own machine before quoting.
+
+| Workload | pread / pwrite | mmap |
+|---|---|---|
+| 1024 random 4 KiB reads | 360 µs (10.9 GiB/s) | 168 µs (23.3 GiB/s) |
+| 1024 sequential 4 KiB reads | 439 µs | 210 µs |
+| 1024 random 4 KiB writes (no sync) | 505 µs | 214 µs |
+| B+ tree get, 200k keys, 64-frame pool | 941 ns | 778 ns |
+
+Reading the numbers:
+
+- On a warm cache, mmap wins by about 2× on raw page access: there is no
+  syscall, just a `memcpy` from already-mapped memory.
+- Through the buffer pool the gap shrinks to about 1.2×, because most of the
+  time goes to the B+ tree search and the pool, not the copy.
+- The mmap write number does not include `msync`, and the OS may write mmap
+  pages to disk whenever it likes. That is the real problem for a database:
+  with a WAL (Stage 2) we must guarantee a page is **not** written before its
+  log record, and mmap gives us no way to stop the OS. Errors also arrive as
+  `SIGBUS` instead of `io::Error`. See Crotty, Leis, Pavlo, "Are You Sure You
+  Want to Use MMAP in Your Database Management System?" (CIDR 2022).
+- Decision: `FilePager` (pread) stays the default; `MmapPager` is kept for
+  experiments and read-only use.
+
+Cold-cache variant (Linux): drop caches between runs with
+`sync; echo 3 | sudo tee /proc/sys/vm/drop_caches`, then rerun. Expect both
+paths to be dominated by device latency, with mmap paying page-fault costs.
+
+### B+ tree vs SQLite
+
+`benches/btree_vs_sqlite.rs`. 100k random 8-byte keys, 32-byte values,
+16 MiB cache on both sides. SQLite uses a `WITHOUT ROWID` table (a B-tree
+keyed by `k`), `journal_mode=OFF`, `synchronous=OFF`, all inserts in one
+transaction, prepared statements. MiniVecDB has no WAL yet and does one
+`fsync` at the end of the insert run (SQLite does none).
+
+| Workload | MiniVecDB | SQLite 3 (bundled) |
+|---|---|---|
+| Insert 100k random keys | 501 ms (≈200k/s) | 90 ms (≈1.1M/s) |
+| Point lookup (warm) | 538 ns | 2.57 µs |
+
+Honest reading:
+
+- Inserts are about 5.5× slower than SQLite. Every insert decodes and
+  re-encodes the whole leaf (dozens of small `Vec` allocations). SQLite edits
+  its slotted pages in place. Fix: slotted-page layout with in-place insert
+  (planned before Stage 3).
+- Lookups are about 4.8× faster, but this is not a fair win for the storage
+  engine: SQLite's path includes its bytecode VM, statement reset and value
+  marshalling, which we do not have yet. Re-measure after Stage 3 through our
+  own SQL layer.
+
+re lazy: a dirty page goes to disk only when it is evicted or on
   `flush_all`.
 - Eviction policy: LRU (see below). Counters: hits, misses, evictions, dirty
   writebacks.
