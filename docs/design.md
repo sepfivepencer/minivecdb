@@ -472,6 +472,140 @@ vector is pulled up by the keyword side), persistence and HNSW rebuild,
 HNSW recall > 0.95 and exact self-match, tombstones and replacement, RRF
 arithmetic and tie-breaking.
 
+## Stage 5: knowledge-base app (`crates/mvdb-cli`, binary `mvdb`)
+
+### Concepts in short
+
+- **RAG (retrieval-augmented generation):** do not ask a model to remember
+  your notes. Search them first, paste the few best passages into the
+  prompt, and ask the model to answer *only from those passages* and cite
+  them. The answer is grounded and checkable, and the model never sees the
+  rest of the knowledge base.
+- **Chunking:** retrieval works on passages, not files. A passage should be
+  small enough to be about one thing (here ≤ 640 bytes) and should keep its
+  context: the heading path it sits under (`Recovery > Checkpoints`). The
+  document title (the first `# ` heading) is stored once on the document.
+- **Embeddings:** a model maps text to a vector so that texts with similar
+  meaning get nearby vectors. Different models give vectors in different
+  spaces, which cannot be compared, so a knowledge base must remember which
+  model built it.
+- **Wire protocol:** bytes on a socket have no message boundaries. A
+  length-prefixed frame (`u32 length, u8 opcode, payload`) tells the reader
+  exactly how much to read before parsing. See [protocol.md](protocol.md).
+
+### Design
+
+```
+Markdown / text / PDF ─► chunk ─► embed ─┬─► SQL: documents, passages
+                                          └─► SearchIndex: BM25 + HNSW (passage id = doc id)
+question ─► hybrid search ─► top-k passages ─► prompt with [1]..[k] ─► LLM ─► answer + sources
+```
+
+- **Everything is in the one database file.** `documents` and `passages`
+  are ordinary SQL tables, so `mvdb sql "SELECT ..."` works on them. The
+  passage id is also its id in the search index.
+- **Chunker:** paragraphs and fenced code blocks are the units. Blocks under
+  the same heading are packed greedily up to 640 bytes. A block that is too
+  long is cut at a line end, then a sentence end, then a space, in the
+  second half of the window. It is only cut mid-word as a last resort, and
+  always on a UTF-8 boundary. Front matter is skipped. A row (ids, heading,
+  body) must fit one 1 KiB B+ tree value, because overflow pages are not
+  implemented, and that is where the 640-byte limit comes from. A proptest
+  checks that every word of the input (except heading lines) comes out, in
+  order, and that no passage is over the limit.
+- **What gets indexed** is `title + heading + body`, so a question about
+  "WAL recovery" matches a passage under the heading "Recovery" in the
+  document titled "Write-ahead log", even when the body says neither word.
+- **Re-import is incremental:** a content hash (FNV-1a) per document. If
+  the hash is unchanged, the file is skipped. If it changed, the old
+  passages and index entries are deleted and the file is re-chunked.
+- **Crash safety across two indexes:** each SQL statement and each index
+  update is its own transaction (there is no cross-statement transaction
+  API in the SQL layer yet). Import writes passages first and the
+  `documents` row last, so a document row means "complete". On open,
+  passages whose document row is missing are deleted from both the table
+  and the index. Search skips index entries that have no row.
+- **Embedders** are a trait with four implementations, chosen by a spec
+  string: `hash` (built-in, offline, deterministic feature hashing of words
+  and character trigrams; it is lexical and does *not* know synonyms, and
+  the docs say so), `ollama:<model>`, `openai:<model>` (any
+  OpenAI-compatible server), and `cmd:<program>` (JSON on stdin/stdout, a
+  hook for your own model). The name is stored in `kb_meta`, and opening
+  with a different embedder is an error.
+- **LLMs** are a trait too: `ollama:<model>` (local and private),
+  `openai:<model>`, and `anthropic[:<model>]`. The Anthropic client calls
+  the Messages API over plain HTTP, because there is no official Rust SDK.
+  It uses `claude-opus-5-5` with adaptive thinking by default, turns on
+  server-side refusal fallback, and reads only the `text` blocks of the
+  reply. With `--llm none` (the default), `ask` prints the retrieved
+  passages, so the tool is useful with no model at all.
+- **Prompt:** numbered sources `[n] title > heading (path)` followed by the
+  passage. The system prompt says to answer only from the sources, cite
+  them as `[n]`, and say so when the sources do not contain the answer. If
+  retrieval finds nothing, the LLM is not called.
+- **Server:** one thread per connection (`std::thread::scope`), all sharing
+  one `Kb`. The storage engine's locks make concurrent use safe. A malformed
+  frame gets an error reply and the connection is closed. Every other error
+  leaves the connection open. Frames are capped at 16 MiB, and every count
+  in a message is checked against the bytes left, so a forged count cannot
+  cause a huge allocation (fuzzed with proptest).
+- **Flat vector search for small collections:** in Stage 4 the HNSW graph
+  was rebuilt on every open. For a one-shot CLI command on 5,800 passages,
+  that rebuild was 3.2 s of a 3.2 s search. `Params::flat_below` now keeps
+  the index flat (exact brute-force scan) until the collection reaches
+  20,000 vectors, and builds the graph once at that point. Scanning 5,800
+  × 256 floats takes well under a millisecond. **Open + search went from
+  3.2 s to 27 ms.** It is also exact (recall 1.0). This is the same advice
+  FAISS gives: use a flat index for small collections.
+
+### Numbers (same 4-vCPU VM)
+
+Corpus: 500 generated Markdown notes, 4 MB, 5,812 passages, `hash`
+embedder with 256 dims.
+
+| What | Time |
+|---|---|
+| `mvdb import` (chunk, embed, SQL insert, index; durable) | 8.6 s (≈ 680 passages/s) |
+| `mvdb search` as a fresh process (open + search) | 27 ms (was 3.2 s before flat search) |
+| `Kb::search` top-5 hybrid, in process (`benches/kb.rs`) | 2.38 ms |
+| Same search over TCP on loopback | 2.62 ms |
+| Ping round trip over TCP | 32 µs |
+
+Import is bound by one durable commit per index update. A batch import
+transaction would remove most of the fsyncs. Search time is mostly BM25 on
+a vocabulary of only 60 words, where every term is in most passages (the
+worst case, as in Stage 4).
+
+### Testing
+
+- Chunker: unit cases (heading paths, title fallback, packing, code fences,
+  sentence splits, PDF page breaks), plus proptests for word preservation,
+  size limits and UTF-8 safety.
+- Knowledge base: import a fixture directory (Markdown, text and a
+  hand-written two-page PDF); incremental re-import (unchanged, changed,
+  removed); reopen with HNSW rebuild; refusing a different embedder;
+  keyword-only mode; a broken PDF is reported but does not stop the import;
+  SQL injection-shaped and Unicode text; cleanup of an interrupted import;
+  the RAG prompt shape with a fake LLM.
+- Providers: every embedder and LLM client against a mock HTTP server on
+  localhost. The tests check the exact request (path, headers, JSON body)
+  and the reply parsing, including Anthropic thinking blocks, refusals, and
+  API error messages. No network or API keys needed.
+- Protocol: request/response round-trip proptests, a garbage-input fuzz
+  test, frame limits, pinned wire bytes, and an end-to-end server test with
+  8 concurrent clients.
+- CLI: runs the real `mvdb` binary for import, search, ask, sql (argument
+  and stdin), docs, stats, and `serve` + `remote`.
+
+### Known limits
+
+- No file lock: two processes opening the same file at once are not
+  detected.
+- The server has no authentication and no TLS. It binds to localhost by
+  default.
+- PDF text extraction handles text PDFs, not scanned images (no OCR).
+- Import is not one transaction (see "Crash safety" above).
+
 ## Testing strategy
 
 - Tests are written before the code.

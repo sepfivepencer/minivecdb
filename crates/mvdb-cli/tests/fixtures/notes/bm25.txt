@@ -1,0 +1,9 @@
+BM25 ranks documents for a keyword query.
+
+Each query term contributes its inverse document frequency times a
+saturating function of how often the term appears in the document. The
+parameter k1 controls saturation and b controls how much long documents
+are penalized.
+
+Reciprocal rank fusion merges the BM25 list with the vector list by
+summing 1 / (60 + rank) for every list a document appears in.

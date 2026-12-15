@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/mvdb-search","crates/mvdb-sql","crates/mvdb-storage"]
+members = ["crates/mvdb-cli", "crates/mvdb-search", "crates/mvdb-sql", "crates/mvdb-storage"]
 
 [workspace.package]
 version = "0.1.0"

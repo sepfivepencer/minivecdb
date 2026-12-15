@@ -5,7 +5,7 @@ search (BM25)** and **vector search (HNSW)**, and merges keyword and vector
 results with Reciprocal Rank Fusion. Built as a private local knowledge base
 for RAG over your notes, PDFs and slides.
 
-> Status: **Stages 1–4 of 5 done** (storage, transactions + recovery, SQL, hybrid search). RAG app next.
+> Status: **all 5 stages done**: storage, transactions + recovery, SQL, hybrid search, and the `mvdb` knowledge-base CLI with RAG answers and a TCP server. A Python binding is next.
 
 ## Why
 
@@ -17,9 +17,20 @@ for one person. MiniVecDB is one file that does both.
 
 ```mermaid
 flowchart TD
-    CLI["mvdb CLI / TCP server (Stage 5)"] --> SQL
-    SQL["SQL: parser, cost-based optimizer, volcano executor (Stage 3)"] --> IDX
-    SQL --> TXN
+    subgraph app["mvdb (Stage 5)"]
+        CLI["CLI: import / search / ask / sql"]
+        SRV["TCP server, binary protocol"]
+        CH["Chunker: Markdown, text, PDF"]
+        EMB["Embedders: hash, Ollama, OpenAI-compatible, command"]
+        LLM["LLMs: Ollama, OpenAI-compatible, Anthropic"]
+    end
+    CLI --> CH --> EMB
+    CLI --> LLM
+    CLI --> SQL
+    SRV --> SQL
+    CLI --> IDX
+    SRV --> IDX
+    SQL["SQL: parser, cost-based optimizer, volcano executor (Stage 3)"] --> TXN
     IDX["Hybrid search: BM25 + HNSW + RRF (Stage 4)"] --> TXN
     TXN["Transactions: strict 2PL, wait-die (Stage 2)"] --> BT
     BT["B+ tree (Stage 1)"] --> BP
@@ -28,7 +39,9 @@ flowchart TD
     WAL --> FILE[(".mvdb file + .mvdb-wal")]
 ```
 
-<!-- TODO(stage 5): GIF demo of `mvdb ask` here -->
+![mvdb demo: importing notes, hybrid search, SQL over the same file, and a remote search over TCP](docs/demo.gif)
+
+The GIF is a real session, recorded by [`scripts/demo_gif.py`](scripts/demo_gif.py).
 
 ## Roadmap
 
@@ -38,7 +51,8 @@ flowchart TD
 | 2 | WAL, checkpoints, crash recovery, strict 2PL | done |
 | 3 | SQL subset, volcano executor, joins, cost-based optimizer | done |
 | 4 | BM25 inverted index, HNSW, RRF, recall@k benchmark | done |
-| 5 | `mvdb` RAG CLI, TCP server with a binary protocol, Python binding | planned |
+| 5 | `mvdb` RAG CLI, TCP server with a binary protocol | done |
+| next | Python binding, persisted HNSW graph, batch import transactions | planned |
 
 ## Benchmarks
 
@@ -54,10 +68,50 @@ they mean are in [docs/design.md](docs/design.md). Run `cargo bench` yourself.
 | SQL point select by primary key | 3.3 µs | SQLite: 1.2 µs |
 | SQL join + filter (20k ⋈ 10k rows) | 4.6 ms | SQLite: 0.62 ms |
 | recall@10 at ef=64 (20k × 128-d) | 0.985, 185 µs | hnswlib: 0.985, 65 µs |
+| `mvdb search` as a new process, 5.8k passages | 27 ms | — |
+| Hybrid search over TCP, 5.8k passages | 2.62 ms | — |
 
 ## Usage
 
-SQL (Stage 3):
+### Knowledge base (`mvdb`)
+
+```sh
+cargo install --path crates/mvdb-cli      # installs the `mvdb` binary
+
+mvdb import ~/notes ~/papers/raft.pdf     # Markdown, text and PDF; directories are walked
+mvdb search "why is recovery redo-only"   # hybrid keyword + vector search
+mvdb ask "how do checkpoints work?" --llm ollama:llama3.2
+mvdb sql "SELECT title, passages FROM documents ORDER BY passages DESC LIMIT 5"
+mvdb docs                                 # list documents
+mvdb serve --addr 127.0.0.1:7878          # binary protocol, see docs/protocol.md
+mvdb remote 127.0.0.1:7878 search "wal checksum"
+```
+
+The database file is `kb.mvdb` unless you pass `--db` or set `MVDB_DB`.
+Running `import` again only re-reads files whose content has changed.
+
+**Embedders** (`--embedder` or `MVDB_EMBEDDER`; use the same one every time,
+because vectors from different models cannot be compared):
+
+| Spec | Notes |
+|---|---|
+| `hash` (default) | Built in, offline. Matches words and word parts, but **not meaning**: it does not know that "car" ≈ "automobile". Good for trying the tool. |
+| `ollama:nomic-embed-text` | A local model through [Ollama](https://ollama.com). Private and semantic. |
+| `openai:<model>` | Any OpenAI-compatible `/embeddings` server (`OPENAI_BASE_URL`, `OPENAI_API_KEY`), such as llama.cpp, vLLM or LM Studio |
+| `cmd:<program>` | Your own model: gets `{"texts": [...]}` on stdin, prints `{"embeddings": [[...]]}` |
+| `none` | Keyword search only |
+
+**LLMs for `ask`** (`--llm` or `MVDB_LLM`). Only the question and the top
+passages are sent to the model:
+
+| Spec | Notes |
+|---|---|
+| `none` (default) | No model: prints the retrieved passages |
+| `ollama:llama3.2` | Local through Ollama (`OLLAMA_HOST`); nothing leaves your machine |
+| `openai:<model>` | Any OpenAI-compatible `/chat/completions` server |
+| `anthropic` | Anthropic Messages API (default model `claude-opus-5-5`, or `anthropic:<model>`); set `ANTHROPIC_API_KEY` |
+
+### SQL (Stage 3)
 
 ```rust
 use mvdb_sql::Database;
@@ -71,7 +125,7 @@ print!("{}", db.execute("EXPLAIN SELECT title FROM notes WHERE id = 2")?);
 
 Interactive shell: `cargo run -p mvdb-sql --example sql_repl -- my.mvdb`
 
-Storage API (Stage 2):
+### Storage API (Stage 2)
 
 ```rust
 use mvdb_storage::{Db, Options};
@@ -96,7 +150,8 @@ cargo bench
 
 ## Design
 
-See [docs/design.md](docs/design.md).
+See [docs/design.md](docs/design.md) for every stage, and
+[docs/protocol.md](docs/protocol.md) for the wire protocol.
 
 ## License
 

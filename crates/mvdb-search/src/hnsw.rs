@@ -25,6 +25,12 @@ pub struct Params {
     pub ef_construction: usize,
     /// RNG seed (level assignment), for reproducible graphs.
     pub seed: u64,
+    /// Below this many vectors, skip the graph and scan all vectors
+    /// exactly ("flat" search). The graph is built once the collection
+    /// reaches this size. Scanning a few thousand vectors takes about a
+    /// millisecond, while building the graph on every open of a small
+    /// collection costs seconds. `0` = always use the graph.
+    pub flat_below: usize,
 }
 
 impl Default for Params {
@@ -34,6 +40,7 @@ impl Default for Params {
             m0: 32,
             ef_construction: 200,
             seed: 0x9E37_79B9,
+            flat_below: 0,
         }
     }
 }
@@ -60,6 +67,9 @@ pub struct Hnsw {
     entry: Option<u32>,
     rng: u64,
     live: usize,
+    /// Nodes `0..linked` are in the graph; the rest are only in `data`
+    /// (flat mode).
+    linked: usize,
 }
 
 /// (distance, node) ordered by distance.
@@ -121,6 +131,7 @@ impl Hnsw {
             entry: None,
             rng: p.seed | 1,
             live: 0,
+            linked: 0,
         }
     }
 
@@ -249,6 +260,24 @@ impl Hnsw {
         });
         self.by_id.insert(id, me);
         self.live += 1;
+        if self.uses_graph() || self.nodes.len() >= self.p.flat_below {
+            // Link this node, plus any left unlinked while in flat mode.
+            while self.linked < self.nodes.len() {
+                self.link(self.linked as u32);
+                self.linked += 1;
+            }
+        }
+    }
+
+    /// True once the graph is built (always, with `flat_below == 0`).
+    pub fn uses_graph(&self) -> bool {
+        self.linked > 0
+    }
+
+    /// Connect node `me` (already in `nodes` and `data`) into the graph.
+    fn link(&mut self, me: u32) {
+        let level = self.nodes[me as usize].links.len() - 1;
+        let q = self.vec(me).to_vec();
         let Some(entry) = self.entry else {
             self.entry = Some(me);
             return;
@@ -303,6 +332,9 @@ impl Hnsw {
     /// best first. `ef` (≥ k) trades speed for recall.
     pub fn search(&self, q: &[f32], k: usize, ef: usize) -> Vec<(u64, f32)> {
         assert_eq!(q.len(), self.dim, "query dimension mismatch");
+        if !self.uses_graph() {
+            return self.brute_force(q, k);
+        }
         let Some(entry) = self.entry else {
             return Vec::new();
         };
@@ -322,7 +354,8 @@ impl Hnsw {
             .collect()
     }
 
-    /// Exact top-`k` by scanning everything (for recall measurement).
+    /// Exact top-`k` by scanning everything (flat search, and the ground
+    /// truth for recall measurement).
     pub fn brute_force(&self, q: &[f32], k: usize) -> Vec<(u64, f32)> {
         let q = normalize(q);
         let mut all: Vec<(u64, f32)> = self
@@ -399,6 +432,30 @@ mod tests {
         let ids: Vec<u64> = h.search(&data[30], 2, 50).iter().map(|x| x.0).collect();
         assert!(ids.contains(&20) && ids.contains(&30), "{ids:?}");
         assert_eq!(h.len(), 499);
+    }
+
+    #[test]
+    fn flat_mode_is_exact_then_builds_the_graph() {
+        let data = rand_vecs(600, 16, 5);
+        let p = Params {
+            flat_below: 500,
+            ..Params::default()
+        };
+        let mut h = Hnsw::new(16, p);
+        for (i, v) in data.iter().take(499).enumerate() {
+            h.insert(i as u64, v);
+        }
+        assert!(!h.uses_graph());
+        h.remove(3);
+        for q in data.iter().take(20) {
+            assert_eq!(h.search(q, 10, 10), h.brute_force(q, 10));
+        }
+        for (i, v) in data.iter().enumerate().skip(499) {
+            h.insert(i as u64, v);
+        }
+        assert!(h.uses_graph());
+        assert!(recall(&h, &data[..50], 10, 64) > 0.95);
+        assert!(h.search(&data[3], 5, 32).iter().all(|(id, _)| *id != 3));
     }
 
     #[test]
