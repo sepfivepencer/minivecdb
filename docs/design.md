@@ -279,6 +279,110 @@ B+ tree ──► BufferPool ──► WalPager ──► x.mvdb-wal  (append-on
 The durable commit is almost all fsync latency. Group commit (one fsync for
 many concurrent committers) is the standard fix.
 
+## Stage 3: query layer (`crates/mvdb-sql`)
+
+### Concepts in short
+
+- **Relational algebra:** queries are trees of operators: selection σ
+  (filter rows), projection π (pick columns), join ⋈, sort, limit. SQL is
+  parsed into such a tree, then rewritten into a cheaper equivalent one.
+- **Volcano (iterator) model:** every operator has `next()` that returns one
+  row. The root pulls rows from its children, which pull from theirs. Simple
+  and composable; costs one virtual call per row per operator.
+- **Join algorithms:** *nested loop* compares every pair (works for any
+  condition, O(L·R)); *index nested loop* probes an index of the inner table
+  for each outer row (O(L·log R)); *hash join* builds a hash table on the
+  smaller side and probes it with the other (O(L+R), equality only).
+- **Cost-based optimizer:** estimate how many rows each operator produces
+  (cardinality) and how much work it costs, then pick the cheapest plan.
+  Estimates come from statistics (here: row counts) and default
+  selectivities (System R style: `col = const` keeps 10%, ranges a third).
+
+### Pipeline
+
+```
+SQL ─► lexer ─► recursive-descent parser ─► AST ─► binder ─► optimizer ─► physical plan ─► executor
+```
+
+- **Supported:** `CREATE TABLE` (INT, FLOAT, TEXT, BOOL, `INTEGER PRIMARY
+  KEY`, `NOT NULL`), `INSERT` (multi-row, column list), `SELECT` with inner
+  joins (`JOIN ... ON` and comma joins), `WHERE` with three-valued logic,
+  `ORDER BY`, `LIMIT`, `UPDATE`, `DELETE`, `EXPLAIN`.
+- **Catalog:** a B+ tree in storage root slot 8, one entry per table (tree
+  id, columns, primary key, next row id, row count).
+- **Rows:** each table is a B+ tree keyed by row id (encoded so byte order is
+  numeric order). An `INTEGER PRIMARY KEY` *is* the row id, like SQLite, so
+  primary-key lookups and range scans come for free.
+- **Statements are autocommit transactions** with automatic retry on
+  wait-die conflicts (keeping the original timestamp).
+
+### Optimizer
+
+1. Bind names to `(table, column)`; WHERE and all ON clauses become one list
+   of conjuncts (equivalent for inner joins).
+2. **Predicate pushdown:** single-table conjuncts go to that table's scan.
+3. **Access path:** `pk = c` → `PkLookup`; `pk </<=/>/>= c` (combined) →
+   `PkRange`; otherwise `SeqScan` with the filter.
+4. **Join order (greedy):** start from the table with the fewest estimated
+   rows; repeatedly add the table whose join is cheapest, skipping tables
+   with no join predicate while connected ones remain (avoids cross
+   products). Each step costs IndexNestedLoop, HashJoin and NestedLoop.
+5. Leftover predicates → Filter; then Sort, Project, Limit.
+
+Costs: SeqScan = N, PkLookup = 3, PkRange = 3 + matched, INL = outer +
+3·outer rows, HashJoin = L + R (+ child costs), NestedLoop = L·R. The
+optimizer really is cost-based: `orders JOIN users ON u.id = o.user_id`
+uses a hash join when both tables have a handful of rows and switches to
+an index nested loop once `users` has 1,000 rows (see
+`explain_picks_access_paths_and_joins`).
+
+### Executor
+
+Volcano operators: Scan (streams 256-row batches from storage, so big
+tables are never loaded whole), PkLookup, IndexNestedLoop, HashJoin (build
+side = smaller estimate), NestedLoop (inner side materialized once),
+Filter, Sort, Project, Limit. Expressions are bound once, then compiled to
+row positions for the concrete row layout of each operator.
+
+### Testing
+
+Parser unit tests (precedence, syntax errors), end-to-end SQL tests (NULL
+logic, constraints, atomic multi-row insert, joins in both syntaxes, 3-way
+join with ORDER BY/LIMIT, UPDATE/DELETE, persistence, EXPLAIN choices), a
+row-codec round-trip property test, and a property test that runs hash,
+index-nested-loop and nested-loop joins on random data (with NULLs) and
+compares against a brute-force join computed in the test.
+
+### Numbers vs SQLite (same 4-vCPU VM, `benches/sql_vs_sqlite.rs`)
+
+10k users, 20k orders. SQLite in WAL mode with `synchronous=FULL`, so
+autocommit inserts are durable on both sides.
+
+| Query | MiniVecDB | SQLite |
+|---|---|---|
+| `SELECT name FROM users WHERE id = ?` | 3.3 µs | 1.2 µs |
+| Join + filter (`orders ⋈ users`, `total > 98`) | 4.6 ms | 0.62 ms |
+| Durable single-row INSERT | 189 µs | 55 µs |
+
+Honest reading:
+
+- Point select: we parse and plan every statement (no prepared-statement
+  cache), SQLite reuses a compiled statement. 2.8× slower.
+- Join: 7.5× slower. Our scan decodes every row into `Vec<Value>` and the
+  row-at-a-time `Box<dyn Operator>` calls add up; SQLite's bytecode VM reads
+  columns lazily from the page. The default selectivity for `total > 98` is
+  1/3 while the true value is 1%, so cost estimates are also far off;
+  histograms would fix that.
+- Insert: we log full 4 KiB page images for every page a statement touches
+  (row leaf + catalog page + header) and fsync; SQLite's WAL also logs pages
+  but touches fewer. Group commit and physiological logging are the fixes.
+
+### Known limits
+
+No aggregates/GROUP BY, no secondary indexes, no outer joins, rows up to
+1 KiB (no overflow pages), primary key cannot be updated, statements are
+autocommit only.
+
 ## Testing strategy
 
 - Tests are written before the code.

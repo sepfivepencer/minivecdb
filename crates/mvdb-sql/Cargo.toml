@@ -1,0 +1,21 @@
+[package]
+name = "mvdb-sql"
+description = "MiniVecDB query layer: SQL parser, planner, cost-based optimizer, volcano executor"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+mvdb-storage = { path = "../mvdb-storage" }
+
+[dev-dependencies]
+proptest.workspace = true
+tempfile.workspace = true
+criterion.workspace = true
+rand.workspace = true
+rusqlite.workspace = true
+
+[[bench]]
+name = "sql_vs_sqlite"
+harness = false
