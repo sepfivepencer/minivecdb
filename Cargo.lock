@@ -504,6 +504,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "mvdb-search"
+version = "0.1.0"
+dependencies = [
+ "criterion",
+ "mvdb-storage",
+ "proptest",
+ "rand 0.8.8",
+ "tempfile",
+]
+
+[[package]]
 name = "mvdb-sql"
 version = "0.1.0"
 dependencies = [

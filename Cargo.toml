@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/mvdb-sql","crates/mvdb-storage"]
+members = ["crates/mvdb-search","crates/mvdb-sql","crates/mvdb-storage"]
 
 [workspace.package]
 version = "0.1.0"
@@ -18,3 +18,8 @@ rusqlite = { version = "0.32", features = ["bundled"] }
 
 [profile.bench]
 debug = true
+
+# Tests build with light optimization: the HNSW and proptest suites are
+# 10x faster and debug assertions stay on.
+[profile.test]
+opt-level = 1
